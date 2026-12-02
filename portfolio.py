@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import json
+import os
 import re
 import base64
 import hashlib
@@ -1588,6 +1589,13 @@ def inject_custom_css():
     .alloc-legend { display: flex; gap: 1.1rem; flex-wrap: wrap; margin-top: 0.55rem; font-size: 0.76rem; color: #9FB0CB; }
     .alloc-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 0.35rem; }
 
+    /* ---------- Avvertenza ---------- */
+    .disclaimer {
+        display: flex; gap: 0.55rem; align-items: flex-start; background: #FFF8E6; border: 1px solid #F1DDA6;
+        border-left: 4px solid #D99A06; border-radius: 10px; padding: 0.55rem 0.9rem; font-size: 0.82rem; color: #5B4A1B;
+        margin-bottom: 0.4rem; line-height: 1.45;
+    }
+
     /* ---------- Barra di inserimento asset ---------- */
     .st-key-srcbox {
         background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 0.8rem 1.1rem 0.7rem; margin-bottom: 0.8rem;
@@ -1665,10 +1673,86 @@ if "pending_additions" not in st.session_state:
 # ======================================================
 # SALVATAGGIO PERSISTENTE SU DISCO (portafoglio + registro operazioni)
 # ======================================================
+# Modalità di archiviazione:
+#  - "session": i dati restano SOLO nella sessione del browser di chi usa l'app (default online, es. Streamlit Cloud):
+#    ogni utente vede solo i propri dati, il server non conserva nulla; si salvano/ripristinano con un file di backup.
+#  - "disk": file JSON nella cartella data/ (default in locale, comodo per uso personale).
+# Si può forzare con la variabile d'ambiente PORTFOLIO_STORAGE=session|disk.
+_storage_env = os.environ.get("PORTFOLIO_STORAGE", "").strip().lower()
+STORAGE_MODE = _storage_env if _storage_env in ("session", "disk") else (
+    "session" if Path("/mount/src").exists() else "disk")
 SAVE_DIR = Path("data")
-SAVE_DIR.mkdir(exist_ok=True)
-SAVE_FILE = SAVE_DIR / "portfolio_save.json"
-TRANSACTIONS_FILE = SAVE_DIR / "transactions_save.json"
+if STORAGE_MODE == "disk":
+    SAVE_DIR.mkdir(exist_ok=True)
+
+
+class StoreFile:
+    """File JSON con la stessa interfaccia minima di Path (exists/read_text/write_text/unlink),
+    salvato su disco oppure nella sessione dell'utente a seconda di STORAGE_MODE."""
+
+    def __init__(self, name):
+        self.name = name
+        self.path = SAVE_DIR / name
+
+    def _bucket(self):
+        return st.session_state.setdefault("_session_store", {})
+
+    def exists(self):
+        return self.name in self._bucket() if STORAGE_MODE == "session" else self.path.exists()
+
+    def read_text(self, encoding="utf-8"):
+        if STORAGE_MODE == "session":
+            if self.name not in self._bucket():
+                raise FileNotFoundError(self.name)
+            return self._bucket()[self.name]
+        return self.path.read_text(encoding=encoding)
+
+    def write_text(self, text, encoding="utf-8"):
+        if STORAGE_MODE == "session":
+            self._bucket()[self.name] = text
+        else:
+            self.path.write_text(text, encoding=encoding)
+
+    def unlink(self):
+        if STORAGE_MODE == "session":
+            self._bucket().pop(self.name, None)
+        elif self.path.exists():
+            self.path.unlink()
+
+
+SAVE_FILE = StoreFile("portfolio_save.json")
+TRANSACTIONS_FILE = StoreFile("transactions_save.json")
+HISTORY_FILE = StoreFile("history.json")
+STORE_FILES = (SAVE_FILE, TRANSACTIONS_FILE, HISTORY_FILE)
+BACKUP_FORMAT = "portfolio-lab-backup"
+
+
+def export_backup():
+    """Tutti i dati dell'utente (portafoglio salvato, registro, storico) in un unico JSON scaricabile."""
+    files = {}
+    for f_ in STORE_FILES:
+        if f_.exists():
+            try:
+                files[f_.name] = json.loads(f_.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return json.dumps({"format": BACKUP_FORMAT, "version": 1,
+                       "exported_at": pd.Timestamp.now().isoformat(), "files": files},
+                      ensure_ascii=False, indent=1).encode("utf-8")
+
+
+def import_backup(raw):
+    """Ripristina un backup creato da export_backup. Ritorna il numero di sezioni ripristinate."""
+    payload = json.loads(raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw)
+    if not isinstance(payload, dict) or payload.get("format") != BACKUP_FORMAT:
+        raise ValueError("il file non è un backup di Portfolio Lab")
+    known = {f_.name: f_ for f_ in STORE_FILES}
+    n = 0
+    for name, content in (payload.get("files") or {}).items():
+        if name in known and isinstance(content, dict):
+            known[name].write_text(json.dumps(content, ensure_ascii=False, indent=1), encoding="utf-8")
+            n += 1
+    return n
 
 
 def save_portfolio_to_disk(df, targets, benchmark_ticker):
@@ -2927,7 +3011,6 @@ def render_blotter(slot, rows):
 
 
 # ---------- Storico del portafoglio (snapshot nel tempo) ----------
-HISTORY_FILE = SAVE_DIR / "history.json"
 
 
 def history_key():
@@ -3464,6 +3547,27 @@ if SAVE_FILE.exists():
     input_mode_options.append("Portafoglio Salvato")
 if st.session_state.get("input_mode") not in (None, *input_mode_options):
     del st.session_state["input_mode"]
+DISCLAIMER_SHORT = ("<b>Strumento didattico e dimostrativo, non è consulenza finanziaria.</b> "
+                    "Dati di mercato da Yahoo Finance, possibili ritardi o errori. "
+                    "Non inserire dati reali di clienti: usa portafogli di prova o anonimizzati.")
+st.html(f'<div class="disclaimer">{DISCLAIMER_SHORT}</div>')
+with st.expander("Avvertenze, limiti dei dati e privacy", icon=":material/gavel:"):
+    st.markdown(
+        "- **Nessuna consulenza.** Portfolio Lab è uno strumento di analisi a scopo didattico e dimostrativo. Analisi, "
+        "piani di ribilanciamento, simulazioni e indicatori non costituiscono consulenza in materia di investimenti né "
+        "raccomandazioni personalizzate ai sensi della normativa vigente (MiFID II / TUF). Le decisioni di investimento restano "
+        "di chi le prende.\n"
+        "- **Dati di mercato.** Prezzi, cambi, composizioni e anagrafiche provengono da Yahoo Finance tramite la libreria "
+        "*yfinance*: possono essere in ritardo, incompleti o errati e non sono verificati. I rendimenti sono convertiti in EUR.\n"
+        "- **Stime.** L'esposizione geografica usa composizioni d'indice approssimate e le prime posizioni pubblicate dei fondi; "
+        "la fiscalità è semplificata (26% / 12,5%, minusvalenze, bollo) e non sostituisce il calcolo dell'intermediario. "
+        "Simulazioni e backtest si basano su dati passati, che non garantiscono risultati futuri.\n"
+        + ("- **Privacy.** I dati che inserisci restano solo nella tua sessione del browser: non vengono salvati sul server "
+           "né sono visibili ad altri utenti, e si perdono chiudendo o ricaricando la pagina. Per conservarli scarica il "
+           "*backup* dalla barra laterale (sezione Salvataggio). Non inserire comunque dati personali o di clienti reali."
+           if STORAGE_MODE == "session" else
+           "- **Privacy.** In questa installazione locale i dati salvati sono scritti nella cartella `data/` del computer "
+           "che esegue l'app. Non inserire dati personali o di clienti reali se l'app è condivisa."))
 with st.container(key="srcbox"):
     st.markdown('<div class="sec-title">Fonte del portafoglio</div>', unsafe_allow_html=True)
     input_mode = st.radio("Fonte del portafoglio", input_mode_options, horizontal=True, label_visibility="collapsed", key="input_mode")
@@ -3507,7 +3611,7 @@ elif input_mode == "Portafoglio Salvato":
 else:  # Modalità "Carica File"
     src.caption(
         "Foglio, riga di intestazione, colonne e righe valide vengono riconosciuti automaticamente: "
-        "basta caricare il file."
+        "basta caricare il file. Usa file di prova o anonimizzati, senza nomi o dati di clienti reali."
     )
 
     uploaded_file = src.file_uploader(
@@ -3892,6 +3996,10 @@ else:
 with st.sidebar:
     sidebar_group("Salvataggio")
 
+if STORAGE_MODE == "session":
+    st.sidebar.caption("I salvataggi restano solo in questa sessione del browser e non sono visibili ad altri utenti. "
+                       "Per conservarli scarica il backup e ricaricalo alla prossima visita.")
+
 if SAVE_FILE.exists():
     try:
         existing_saved_at = json.loads(SAVE_FILE.read_text(encoding="utf-8")).get("saved_at")
@@ -3914,6 +4022,28 @@ if col_del.button("Elimina", width="stretch"):
         SAVE_FILE.unlink()
         st.sidebar.success("Salvataggio eliminato.")
         st.rerun()
+
+# --- Backup completo: portafoglio salvato + registro operazioni + storico, in un unico file ---
+with st.sidebar:
+    has_backup_data = any(f_.exists() for f_ in STORE_FILES)
+    st.download_button("Scarica backup", data=export_backup() if has_backup_data else b"",
+                       file_name=f"portfolio_lab_backup_{pd.Timestamp.now():%Y%m%d}.json", mime="application/json",
+                       icon=":material/download:", width="stretch", disabled=not has_backup_data,
+                       help="Portafoglio salvato, registro operazioni e storico in un unico file JSON.")
+    backup_up = st.file_uploader("Ripristina da backup", type=["json"], key="backup_file",
+                                 help="Carica un file scaricato con «Scarica backup».")
+    if backup_up is not None:
+        backup_sig = hashlib.md5(backup_up.getvalue()).hexdigest()
+        if st.session_state.get("_backup_restored") != backup_sig:
+            try:
+                n_restored = import_backup(backup_up.getvalue())
+                st.session_state["_backup_restored"] = backup_sig
+                st.success(f"Backup ripristinato ({n_restored} sezioni).")
+                st.rerun()
+            except Exception as e_:
+                st.error(f"Backup non valido: {e_}")
+        else:
+            st.caption("Backup ripristinato.")
 
 
 page_header(page_title_, page_sub_)

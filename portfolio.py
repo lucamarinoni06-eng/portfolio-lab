@@ -5,6 +5,7 @@ import numpy as np
 import plotly.graph_objects as go
 import json
 import os
+import time
 import re
 import base64
 import hashlib
@@ -2605,12 +2606,12 @@ for _tk, _nome, _tipo, _cat, _area in (
 CATALOG_BY_TICKER = {a["Ticker"]: a for a in ASSET_CATALOG}
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=86400, show_spinner=False)
 def _classify_ticker_live_cached(ticker):
     """Classifica un ticker non presente nel catalogo curato, interrogando Yahoo Finance.
     Usato come ripiego dallo Screener del Portafoglio quando il titolo non è tra quelli noti."""
     try:
-        info = yf.Ticker(ticker).info
+        info = get_stock_info(ticker)
         quote_type = info.get('quoteType', 'N/D')
         if quote_type == 'EQUITY':
             sector = info.get('sector') or 'Non Specificato'
@@ -2769,10 +2770,15 @@ def _geo_cached(ticker, depth=0):
             name, comp = GEO_INDEX_PROFILES[prof]
             return dict(comp), f"Riconosciuto dal nome: {name} (stima)", 100.0
         if depth == 0:
-            hold = get_top_holdings_pct(ticker)
+            hold, h_status = get_top_holdings_pct(ticker, with_status=True)
+            if h_status == "error":
+                raise YahooUnavailable(f"posizioni di {ticker} non scaricate")   # da non memorizzare in cache
             exp, covered = {}, 0.0
             for sym, w_ in hold.items():
-                sub, _m, cov_ = _geo_cached(sym, depth + 1)
+                try:
+                    sub, _m, cov_ = _geo_cached(sym, depth + 1)
+                except TickerNotFound:
+                    continue
                 if cov_ <= 0:
                     continue
                 covered += w_
@@ -4079,31 +4085,128 @@ def load_benchmark_data(ticker, years):
     return s
 
 
+# ---------- Accesso robusto a Yahoo Finance ----------
+# Yahoo limita spesso le richieste (soprattutto da server cloud condivisi) e in quei casi yfinance a volte solleva
+# un errore, a volte restituisce semplicemente un risultato VUOTO. Un vuoto non va mai memorizzato in cache come
+# "nessun dato", altrimenti il problema resta bloccato per ore: le funzioni in cache sollevano un errore e i wrapper
+# lo traducono in un esito esplicito ("non trovato" oppure "Yahoo non risponde").
+class TickerNotFound(LookupError):
+    """Yahoo Finance ha risposto, ma il ticker non esiste o non ha quel dato."""
+
+
+class YahooUnavailable(RuntimeError):
+    """Yahoo Finance non ha risposto (limite di richieste, rete, autenticazione momentanea)."""
+
+
+def _is_transient(err):
+    msg = f"{type(err).__name__} {err}".lower()
+    return any(k in msg for k in ("ratelimit", "too many requests", "429", "401", "crumb", "unauthorized", "timeout",
+                                  "timed out", "connection", "temporarily", "502", "503", "504", "curl", "ssl", "reset"))
+
+
+def yahoo_retry(fn, attempts=3, base_delay=1.0):
+    """Esegue fn() ritentando con attesa crescente sugli errori momentanei di Yahoo."""
+    last = None
+    for k_ in range(attempts):
+        try:
+            return fn()
+        except TickerNotFound:
+            raise
+        except Exception as e_:
+            last = e_
+            if not _is_transient(e_) or k_ == attempts - 1:
+                break
+            time.sleep(base_delay * (2 ** k_))
+    if last is not None and _is_transient(last):
+        raise YahooUnavailable(str(last)) from last
+    raise last if last is not None else YahooUnavailable("nessuna risposta")
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_stock_info(ticker):
+    """Dizionario info di Yahoo Finance (in cache). Se l'endpoint delle anagrafiche è limitato o incompleto,
+    ricava almeno tipo, valuta e nome dai metadati dei prezzi (endpoint diverso e più tollerante).
+    Solleva TickerNotFound / YahooUnavailable invece di restituire un dizionario vuoto."""
+    tk = yf.Ticker(ticker)
+    info, info_err = {}, None
+    try:
+        info = yahoo_retry(lambda: tk.info) or {}
+    except Exception as e_:
+        info_err = e_
+    if info.get("quoteType"):
+        return info
+    try:
+        meta = yahoo_retry(lambda: tk.get_history_metadata(), attempts=2) or {}
+    except Exception as e_:
+        meta = {}
+        info_err = info_err or e_
+    qt = meta.get("instrumentType")
+    if qt:
+        merged = dict(info)
+        merged.update({"quoteType": qt, "currency": meta.get("currency") or info.get("currency"),
+                       "longName": info.get("longName") or meta.get("longName"),
+                       "shortName": info.get("shortName") or meta.get("shortName"),
+                       "regularMarketPrice": info.get("regularMarketPrice") or meta.get("regularMarketPrice"),
+                       "_partial": True})
+        return merged
+    if info_err is not None and _is_transient(info_err):
+        raise YahooUnavailable(str(info_err))
+    if isinstance(info_err, YahooUnavailable):
+        raise info_err
+    raise TickerNotFound(ticker)
+
+
+def yahoo_reset_cache():
+    """Svuota le cache dei dati anagrafici di Yahoo, per riprovare dopo un blocco momentaneo."""
+    for f_ in (get_stock_info, _get_asset_type_cached, _get_top_holdings_cached, _financial_statement_cached,
+               _classify_ticker_live_cached, _geo_cached):
+        try:
+            f_.clear()
+        except Exception:
+            pass
+
+
+def yahoo_retry_button(key, label="Riprova a scaricare i dati"):
+    st.button(label, key=key, icon=":material/refresh:", on_click=yahoo_reset_cache)
+
+
 # Le funzioni seguenti sono divise in una versione "cached" che lascia propagare gli errori
 # (st.cache_data non memorizza le eccezioni) e un wrapper che li converte in un valore neutro:
 # così un errore di rete momentaneo non resta "bloccato" in cache.
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=86400, show_spinner=False)
 def _get_asset_type_cached(ticker):
-    info = yf.Ticker(ticker).info
-    return info.get('quoteType', 'N/D')
+    return get_stock_info(ticker)["quoteType"]
+
+
+# Tipi noti senza chiedere a Yahoo: meno richieste = meno blocchi sui server cloud
+KNOWN_ASSET_TYPES = {**{t_: "ETF" for t_ in GEO_TICKER_PROFILE},
+                     "VFIAX": "MUTUALFUND", "VTSAX": "MUTUALFUND", "FXAIX": "MUTUALFUND", "FCNTX": "MUTUALFUND", "VBTLX": "MUTUALFUND",
+                     "AAPL": "EQUITY", "MSFT": "EQUITY", "ASML.AS": "EQUITY", "ENI.MI": "EQUITY"}
 
 
 def get_asset_type(ticker):
+    """Tipo di strumento (EQUITY, ETF, MUTUALFUND...). 'N/D' = ticker non trovato; 'ERR' = Yahoo non ha risposto."""
+    if ticker in KNOWN_ASSET_TYPES:
+        return KNOWN_ASSET_TYPES[ticker]
+    cat_ = CATALOG_BY_TICKER.get(ticker, {}).get("Tipologia")
+    if cat_ in ("ETF", "Azione"):
+        return "ETF" if cat_ == "ETF" else "EQUITY"
     try:
         return _get_asset_type_cached(ticker)
-    except Exception:
+    except TickerNotFound:
         return 'N/D'
+    except Exception:
+        return 'ERR'
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=86400, show_spinner=False)
 def _get_top_holdings_cached(ticker):
     t = yf.Ticker(ticker)
-    fd = getattr(t, "funds_data", None)
-    if fd is None:
-        return {}
-    holdings_df = getattr(fd, "top_holdings", None)
+    fd = yahoo_retry(lambda: t.funds_data)
+    holdings_df = yahoo_retry(lambda: getattr(fd, "top_holdings", None)) if fd is not None else None
     if holdings_df is None or holdings_df.empty:
-        return {}
+        # un vuoto può essere un blocco momentaneo di Yahoo: non va memorizzato in cache
+        raise TickerNotFound(f"nessuna posizione per {ticker}")
     d = holdings_df.reset_index()
     weight_col = next((c for c in d.columns if 'percent' in str(c).lower() or 'weight' in str(c).lower()), None)
     if weight_col is None:
@@ -4124,30 +4227,44 @@ def _get_top_holdings_cached(ticker):
     return raw
 
 
-def get_top_holdings_pct(ticker):
+def get_top_holdings_pct(ticker, with_status=False):
     """Restituisce un dizionario {titolo: peso%} con le prime posizioni note a Yahoo Finance.
-    Copertura parziale e non garantita, specialmente per ETF UCITS europei."""
+    Copertura parziale e non garantita, specialmente per ETF UCITS europei.
+    Con with_status=True restituisce (dizionario, esito) con esito 'ok' | 'nodata' | 'error'."""
     try:
-        return dict(_get_top_holdings_cached(ticker))
+        out, status = dict(_get_top_holdings_cached(ticker)), "ok"
+    except TickerNotFound:
+        out, status = {}, "nodata"
     except Exception:
-        return {}
+        out, status = {}, "error"
+    return (out, status) if with_status else out
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_stock_info(ticker):
-    """Dizionario info di Yahoo Finance, in cache per non riscaricarlo a ogni interazione."""
-    return yf.Ticker(ticker).info
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_financial_statement(ticker, freq, doc_type):
+@st.cache_data(ttl=86400, show_spinner=False)
+def _financial_statement_cached(ticker, freq, doc_type):
     stock = yf.Ticker(ticker)
     annual = (freq == "Annuale")
-    if "Income" in doc_type:
-        return stock.financials if annual else stock.quarterly_financials
-    if "Balance" in doc_type:
-        return stock.balance_sheet if annual else stock.quarterly_balance_sheet
-    return stock.cashflow if annual else stock.quarterly_cashflow
+    kind = "income" if "Income" in doc_type else ("balance" if "Balance" in doc_type else "cash")
+    getter = {"income": stock.get_income_stmt, "balance": stock.get_balance_sheet, "cash": stock.get_cash_flow}[kind]
+    df = yahoo_retry(lambda: getter(freq="yearly" if annual else "quarterly"))
+    if df is None or df.empty:
+        # tentativo con l'altro accesso di yfinance (stesse informazioni, chiamata diversa)
+        prop = {"income": ("financials", "quarterly_financials"), "balance": ("balance_sheet", "quarterly_balance_sheet"),
+                "cash": ("cashflow", "quarterly_cashflow")}[kind][0 if annual else 1]
+        df = yahoo_retry(lambda: getattr(stock, prop))
+    if df is None or df.empty:
+        raise TickerNotFound(f"bilancio non disponibile per {ticker}")
+    return df
+
+
+def get_financial_statement(ticker, freq, doc_type):
+    """→ (DataFrame o None, esito 'ok' | 'nodata' | 'error')."""
+    try:
+        return _financial_statement_cached(ticker, freq, doc_type), "ok"
+    except TickerNotFound:
+        return None, "nodata"
+    except Exception:
+        return None, "error"
 
 
 # Funzione per formattare la Market Cap (valore completo, nessun troncamento)
@@ -4927,7 +5044,7 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
                             ["Conto Economico (Income Statement)", "Stato Patrimoniale (Balance Sheet)", "Rendiconto Finanziario (Cash Flow)"]
                         )
 
-                        financial_df = get_financial_statement(selected_ticker, freq, doc_type)
+                        financial_df, fin_status = get_financial_statement(selected_ticker, freq, doc_type)
 
                         if financial_df is not None and not financial_df.empty:
                             if "Income" in doc_type:
@@ -4946,8 +5063,12 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
 
                             st.dataframe(format_financial_table(financial_df), width="stretch")
                             st.caption("Importi in milioni (Mln) nella valuta di bilancio; utili per azione e aliquote nella loro unità.")
+                        elif fin_status == "error":
+                            st.warning("Yahoo Finance non ha risposto alla richiesta dei bilanci. Di solito è un limite temporaneo "
+                                       "alle richieste (frequente sui server cloud): riprova tra qualche minuto.", icon=":material/cloud_off:")
+                            yahoo_retry_button("fin_retry")
                         else:
-                            st.warning("Dati di bilancio non disponibili per questo ticker.")
+                            st.warning("Dati di bilancio non disponibili su Yahoo Finance per questo ticker.")
 
                 else:
                     st.info("Il ticker selezionato è un ETF o un indice: bilanci e multipli di valutazione sono disponibili solo per le azioni singole.")
@@ -4961,6 +5082,12 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
                         section_title("Descrizione dell'asset")
                         st.write(summary)
 
+            except TickerNotFound:
+                st.error(f"Yahoo Finance non riconosce il ticker {selected_ticker}: controlla il suffisso di borsa (es. ENI.MI, ASML.AS, SAP.DE).")
+            except YahooUnavailable:
+                st.warning("Yahoo Finance non ha risposto (limite temporaneo alle richieste o problema di rete, frequente sui "
+                           "server cloud). Riprova tra qualche minuto.", icon=":material/cloud_off:")
+                yahoo_retry_button("b_retry")
             except Exception as ex:
                 st.error(f"Impossibile scaricare i dati per {selected_ticker}. Dettaglio: {ex}")
 
@@ -5159,18 +5286,22 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
 
         with st.spinner("Recupero informazioni sui fondi..."):
             asset_types = {t: get_asset_type(t) for t in all_overlap_candidates}
-            etf_candidates = [t for t in all_overlap_candidates if asset_types.get(t) in ('ETF', 'MUTUALFUND')]
-            equity_tickers = [t for t in all_overlap_candidates if asset_types.get(t) not in ('ETF', 'MUTUALFUND', 'N/D')]
+            unreachable = [t for t in all_overlap_candidates if asset_types.get(t) == 'ERR']
+            # se Yahoo non risponde sul tipo, si prova comunque a leggere le posizioni: se ci sono, è un fondo
+            etf_candidates = [t for t in all_overlap_candidates if asset_types.get(t) in ('ETF', 'MUTUALFUND', 'ERR')]
+            equity_tickers = [t for t in all_overlap_candidates if asset_types.get(t) not in ('ETF', 'MUTUALFUND', 'N/D', 'ERR')]
             invalid_tickers = [t for t in all_overlap_candidates if asset_types.get(t) == 'N/D']
 
-            holdings_map = {}
+            holdings_map, holdings_errors = {}, []
             for t in etf_candidates:
-                h = get_top_holdings_pct(t)
+                h, status_ = get_top_holdings_pct(t, with_status=True)
                 if h:
                     holdings_map[t] = h
+                elif status_ == "error" or t in unreachable:
+                    holdings_errors.append(t)
 
             etfs_with_data = list(holdings_map.keys())
-            etfs_without_data = [t for t in etf_candidates if t not in holdings_map]
+            etfs_without_data = [t for t in etf_candidates if t not in holdings_map and t not in holdings_errors]
 
         if equity_tickers:
             st.caption(f"Esclusi dall'analisi perché non sono fondi/ETF: {', '.join(equity_tickers)}")
@@ -5178,6 +5309,10 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
             st.caption(f"Ticker non riconosciuti da Yahoo Finance: {', '.join(invalid_tickers)}")
         if etfs_without_data:
             st.caption(f"Nessun dato sulle posizioni disponibile su Yahoo Finance per: {', '.join(etfs_without_data)}")
+        if holdings_errors:
+            st.warning(f"Yahoo Finance non ha risposto per: {', '.join(holdings_errors)}. Di solito è un limite temporaneo "
+                       "alle richieste (frequente sui server cloud): riprova tra qualche minuto.", icon=":material/cloud_off:")
+            yahoo_retry_button("ov_retry")
 
         if len(etfs_with_data) < 2:
             st.info("Servono almeno 2 ETF/fondi con dati sulle posizioni disponibili per calcolare la sovrapposizione.")

@@ -544,36 +544,6 @@ def fig_projection(years, base, low, high, invested):
     return fig
 
 
-# ---------- Bilancio ----------
-def fig_target_range(low, mean, high, current, sym):
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=[low, high], y=[0, 0], mode="lines", line=dict(color=_rgba(PALETTE["primary"], 0.22), width=16),
-                             showlegend=False, hoverinfo="skip"))
-    for label, v, color, symbol in [("Minimo", low, PALETTE["neutral"], "line-ns"), ("Prezzo attuale", current, PALETTE["ink"], "diamond"),
-                                    ("Target medio", mean, PALETTE["primary"], "circle"), ("Massimo", high, PALETTE["neutral"], "line-ns")]:
-        fig.add_trace(go.Scatter(x=[v], y=[0], mode="markers", name=label,
-                                 marker=dict(size=15 if symbol != "line-ns" else 18, color=color, symbol=symbol,
-                                             line=dict(color="white", width=1.5) if symbol != "line-ns" else dict(color=color, width=2)),
-                                 hovertemplate=f"<b>{label}</b>: {sym}{v:,.2f}<extra></extra>"))
-    fig.update_yaxes(visible=False, range=[-1, 1])
-    fig.update_xaxes(showgrid=False, tickprefix=sym)
-    return fig
-
-
-def fig_financials(fin_df, rows):
-    fig = go.Figure()
-    cols = sorted(fin_df.columns)
-    x = [c.strftime("%Y") if hasattr(c, "strftime") else str(c) for c in cols]
-    for i, name in enumerate(rows):
-        if name in fin_df.index:
-            vals = [fin_df.loc[name, c] for c in cols]
-            fig.add_trace(go.Bar(x=x, y=[v / 1e6 if pd.notna(v) else None for v in vals], name=name, marker_color=_cycle(i),
-                                 hovertemplate="%{y:,.0f} Mln"))
-    fig.update_layout(barmode="group", bargap=0.35)
-    fig.update_yaxes(ticksuffix=" Mln")
-    return fig
-
-
 def fig_overlap_matrix(names, mat):
     text = [[f"{v:.0f}%" for v in row] for row in mat]
     fig = go.Figure(go.Heatmap(z=mat, x=names, y=names, text=text, texttemplate="%{text}", xgap=2, ygap=2, zmin=0, zmax=100,
@@ -2817,7 +2787,7 @@ def fig_world_map(countries_pct):
 NAV_GROUPS = [
     ("Portafoglio", ["Panoramica", "Operazioni", "Storico", "Ribilanciamento del Portafoglio"]),
     ("Analisi", ["Analisi & Rischio", "Dati & Correlazione", "Frontiera Efficiente", "Screener Portafoglio", "Sovrapposizione ETF", "Test del portafoglio"]),
-    ("Strumenti", ["Piano di Accumulo (PAC)", "Bilancio & Valutazione"]),
+    ("Strumenti", ["Piano di Accumulo (PAC)"]),
 ]
 NAV_SECTIONS = [name for _, items in NAV_GROUPS for name in items]
 
@@ -2833,7 +2803,6 @@ PAGE_META = {
     "Test del portafoglio": ("Test del portafoglio", "Backtest storico, stress test e Monte Carlo che includono flussi di cassa, cambio, tasse e costi, con controlli contro l'overfitting."),
     "Sovrapposizione ETF": ("Sovrapposizione ETF", "Quanto le posizioni principali dei tuoi ETF e fondi si ripetono tra loro."),
     "Piano di Accumulo (PAC)": ("Piano di accumulo", "Simula versamenti periodici sul tuo portafoglio con i dati storici e una proiezione futura."),
-    "Bilancio & Valutazione": ("Bilancio e valutazione", "Dati fondamentali, multipli e prezzi obiettivo di un singolo titolo."),
 }
 
 if "selected_nav" not in st.session_state:
@@ -2851,7 +2820,6 @@ NAV_BUTTONS = {
     "Sovrapposizione ETF": ("Overlap ETF", ":material/join_inner:"),
     "Test del portafoglio": ("Backtest & Stress", ":material/science:"),
     "Piano di Accumulo (PAC)": ("PAC", ":material/savings:"),
-    "Bilancio & Valutazione": ("Bilanci", ":material/receipt_long:"),
 }
 
 # ---------- Portafoglio dimostrativo: ETF, fondi comuni, obbligazioni, oro, REIT e azioni ----------
@@ -4158,7 +4126,7 @@ def get_stock_info(ticker):
 
 def yahoo_reset_cache():
     """Svuota le cache dei dati anagrafici di Yahoo, per riprovare dopo un blocco momentaneo."""
-    for f_ in (get_stock_info, _get_asset_type_cached, _get_top_holdings_cached, _financial_statement_cached,
+    for f_ in (get_stock_info, _get_asset_type_cached, _get_top_holdings_cached,
                _classify_ticker_live_cached, _geo_cached):
         try:
             f_.clear()
@@ -4238,72 +4206,6 @@ def get_top_holdings_pct(ticker, with_status=False):
     except Exception:
         out, status = {}, "error"
     return (out, status) if with_status else out
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def _financial_statement_cached(ticker, freq, doc_type):
-    stock = yf.Ticker(ticker)
-    annual = (freq == "Annuale")
-    kind = "income" if "Income" in doc_type else ("balance" if "Balance" in doc_type else "cash")
-    getter = {"income": stock.get_income_stmt, "balance": stock.get_balance_sheet, "cash": stock.get_cash_flow}[kind]
-    df = yahoo_retry(lambda: getter(freq="yearly" if annual else "quarterly"))
-    if df is None or df.empty:
-        # tentativo con l'altro accesso di yfinance (stesse informazioni, chiamata diversa)
-        prop = {"income": ("financials", "quarterly_financials"), "balance": ("balance_sheet", "quarterly_balance_sheet"),
-                "cash": ("cashflow", "quarterly_cashflow")}[kind][0 if annual else 1]
-        df = yahoo_retry(lambda: getattr(stock, prop))
-    if df is None or df.empty:
-        raise TickerNotFound(f"bilancio non disponibile per {ticker}")
-    return df
-
-
-def get_financial_statement(ticker, freq, doc_type):
-    """→ (DataFrame o None, esito 'ok' | 'nodata' | 'error')."""
-    try:
-        return _financial_statement_cached(ticker, freq, doc_type), "ok"
-    except TickerNotFound:
-        return None, "nodata"
-    except Exception:
-        return None, "error"
-
-
-# Funzione per formattare la Market Cap (valore completo, nessun troncamento)
-def format_market_cap(val, currency="USD"):
-    if not val or not isinstance(val, (int, float)):
-        return "N/D"
-    if val >= 1e12:
-        out = f"{val/1e12:.2f} Trl {currency}"
-    elif val >= 1e9:
-        out = f"{val/1e9:.2f} Mld {currency}"
-    elif val >= 1e6:
-        out = f"{val/1e6:.2f} Mln {currency}"
-    else:
-        out = f"{val:,.0f} {currency}"
-    return out.replace(".", ",") if val >= 1e6 else out
-
-
-# Funzione per formattare i numeri di bilancio (in Milioni con dicitura chiara)
-def format_financial_table(fin_df):
-    """Importi in milioni; utili per azione, aliquote e altri rapporti restano nella loro unità."""
-    out = fin_df.copy().astype(object)
-    for row_name in out.index:
-        label = str(row_name)
-        is_ratio = "EPS" in label or "Per Share" in label or "Rate" in label
-        out.loc[row_name] = [
-            ("N/D" if pd.isna(v) else f"{float(v):,.2f}") if is_ratio else format_financial_value(v)
-            for v in fin_df.loc[row_name].tolist()
-        ]
-    return out
-
-
-def format_financial_value(x):
-    try:
-        if pd.isna(x):
-            return "N/D"
-        val_mln = float(x) / 1e6
-    except (TypeError, ValueError):
-        return "N/D"
-    return f"{val_mln:,.2f} Mln"
 
 
 if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
@@ -4928,168 +4830,6 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
                                   "La coppia più legata, calcolata su una finestra mobile di 90 giorni: la diversificazione non è costante.")
                     rolling_c = daily_returns[hi_pair[1]].rolling(90).corr(daily_returns[hi_pair[2]]).dropna()
                     show_chart(fig_rolling_corr(rolling_c), key="corr_roll", height=260, legend=False)
-
-    # ----------------------------------------------------
-    # SEZIONE: BILANCIO E VALUTAZIONE AZIENDALE
-    # ----------------------------------------------------
-    if selected_nav == "Bilancio & Valutazione":
-        col_sel, _col_sp = st.columns([1, 2])
-        first_stock = next((i_ for i_, t in enumerate(available_tickers) if get_asset_type(t) == "EQUITY"), 0)
-        selected_ticker = col_sel.selectbox("Asset da analizzare", available_tickers, index=first_stock)
-
-        if selected_ticker:
-            try:
-                info = get_stock_info(selected_ticker)
-
-                company_name = info.get('longName', selected_ticker)
-                sector = info.get('sector', 'N/D')
-                industry = info.get('industry', 'N/D')
-                quote_type = info.get('quoteType', 'N/D')
-                currency = info.get('currency') or 'USD'
-                cur_sym = {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}.get(currency, f"{currency} ")
-
-                st.markdown(f'<div class="sec-title" style="font-size:1.25rem">{html.escape(str(company_name))} ({html.escape(selected_ticker)})</div>'
-                            f'<div class="sec-sub">Tipo: {quote_type} · Settore: {sector} · Industria: {industry}</div>',
-                            unsafe_allow_html=True)
-
-                if quote_type == "EQUITY":
-                    market_cap_formatted = format_market_cap(info.get('marketCap'), currency)
-                    vol_avg_3m = info.get('averageVolume', 0)
-                    vol_3m_str = f"{vol_avg_3m/1e6:.2f} Mln" if vol_avg_3m else "N/D"
-                    vol_10d = info.get('averageDailyVolume10Day', 0)
-                    vol_10d_str = f"{vol_10d/1e6:.2f} Mln" if vol_10d else "N/D"
-
-                    # 'trailingAnnualDividendYield' è sempre una frazione (0.005 = 0,5%); 'dividendYield'
-                    # nelle versioni recenti di Yahoo/yfinance è invece GIÀ in percentuale (0.5 = 0,5%),
-                    # quindi la si usa solo come ripiego, senza moltiplicarla per 100.
-                    div_trailing = info.get('trailingAnnualDividendYield')
-                    div_raw = info.get('dividendYield')
-                    if isinstance(div_trailing, (int, float)) and div_trailing > 0:
-                        div_pct = div_trailing * 100
-                    elif isinstance(div_raw, (int, float)) and div_raw > 0:
-                        div_pct = div_raw
-                    else:
-                        div_pct = 0.0
-                    div_str = f"{div_pct:.2f}%"
-
-                    beta = info.get('beta', 'N/D')
-                    beta_str = f"{beta:.2f}" if isinstance(beta, (int, float)) else "N/D"
-
-                    def _mult(key):
-                        v_ = info.get(key, 'N/D')
-                        return f"{v_:.2f}" if isinstance(v_, (int, float)) else "N/D"
-
-                    tab_mkt, tab_val, tab_fin = st.tabs(["Mercato", "Valutazione", "Bilancio"])
-
-                    with tab_mkt:
-                        kpi_strip([
-                            {"label": "Capitalizzazione", "value": market_cap_formatted},
-                            {"label": "Volume medio (3 mesi)", "value": vol_3m_str},
-                            {"label": "Volume medio (10 giorni)", "value": vol_10d_str},
-                            {"label": "Dividend yield", "value": div_str},
-                            {"label": "Beta", "value": beta_str.replace(".", ","),
-                             "help": "Sensibilità del titolo al mercato: oltre 1 amplifica i movimenti, sotto 1 li attutisce."},
-                        ], "mkt")
-                        with st.container(key="panel_b_price"):
-                            section_title("Prezzo nel periodo", f"Andamento di {selected_ticker} negli ultimi {years} {anni_txt}.")
-                            px_ = df_local[selected_ticker].dropna()
-                            fig_px = go.Figure(go.Scatter(x=px_.index, y=px_.values, mode="lines", name=selected_ticker,
-                                                          line=dict(color=PALETTE["primary"], width=2),
-                                                          fill="tozeroy", fillcolor=_rgba(PALETTE["primary"], 0.06),
-                                                          hovertemplate="%{y:,.2f}"))
-                            fig_px.update_yaxes(range=[float(px_.min()) * 0.92, float(px_.max()) * 1.04])
-                            show_chart(fig_px, key="b_price", height=300, legend=False)
-
-                    with tab_val:
-                        kpi_strip([
-                            {"label": "P/E (ultimi 12 mesi)", "value": _mult('trailingPE').replace(".", ",")},
-                            {"label": "P/E (atteso)", "value": _mult('forwardPE').replace(".", ",")},
-                            {"label": "PEG", "value": _mult('pegRatio' if info.get('pegRatio') else 'trailingPegRatio').replace(".", ",")},
-                        ], "val1")
-                        kpi_strip([
-                            {"label": "Prezzo / fatturato (P/S)", "value": _mult('priceToSalesTrailing12Months').replace(".", ",")},
-                            {"label": "Prezzo / patrimonio (P/B)", "value": _mult('priceToBook').replace(".", ",")},
-                            {"label": "EV / EBITDA", "value": _mult('enterpriseToEbitda').replace(".", ",")},
-                        ], "val2")
-
-                        target_price = info.get('targetMeanPrice', None)
-                        current_price = info.get('currentPrice', info.get('regularMarketPrice', None))
-                        target_high = info.get('targetHighPrice', None)
-                        target_low = info.get('targetLowPrice', None)
-                        with st.container(key="panel_b_target"):
-                            section_title("Prezzo obiettivo degli analisti (12 mesi)")
-                            if isinstance(target_price, (int, float)) and isinstance(current_price, (int, float)) and current_price != 0:
-                                upside = ((target_price - current_price) / current_price) * 100
-                                kpi_strip([
-                                    {"label": "Prezzo attuale", "value": f"{cur_sym}{current_price:,.2f}"},
-                                    {"label": "Target medio", "value": f"{cur_sym}{target_price:,.2f}", "delta": f"{upside:+.2f}%"},
-                                    {"label": "Minimo / massimo",
-                                     "value": (f"{cur_sym}{target_low:,.0f} – {cur_sym}{target_high:,.0f}"
-                                               if isinstance(target_low, (int, float)) and isinstance(target_high, (int, float)) else "N/D")},
-                                ], "target")
-                                if isinstance(target_low, (int, float)) and isinstance(target_high, (int, float)):
-                                    show_chart(fig_target_range(target_low, target_price, target_high, current_price, cur_sym),
-                                               key="b_target", height=170, legend=True, hovermode="closest")
-                                recommendation = str(info.get('recommendationKey', '') or '').replace('_', ' ').upper()
-                                if recommendation:
-                                    st.caption(f"Giudizio sintetico di consenso: **{recommendation}**")
-                            else:
-                                st.info("Dati sul prezzo obiettivo degli analisti non disponibili per questo ticker.")
-
-                    with tab_fin:
-                        col_f1, col_f2 = st.columns([1, 2])
-                        freq = col_f1.radio("Frequenza", ["Annuale", "Trimestrale"], horizontal=True)
-                        doc_type = col_f2.selectbox(
-                            "Prospetto contabile",
-                            ["Conto Economico (Income Statement)", "Stato Patrimoniale (Balance Sheet)", "Rendiconto Finanziario (Cash Flow)"]
-                        )
-
-                        financial_df, fin_status = get_financial_statement(selected_ticker, freq, doc_type)
-
-                        if financial_df is not None and not financial_df.empty:
-                            if "Income" in doc_type:
-                                chart_rows = ["Total Revenue", "Net Income"]
-                            elif "Balance" in doc_type:
-                                chart_rows = ["Total Assets", "Total Liabilities Net Minority Interest", "Stockholders Equity"]
-                            else:
-                                chart_rows = ["Operating Cash Flow", "Free Cash Flow"]
-                            if any(r_ in financial_df.index for r_ in chart_rows):
-                                with st.container(key="panel_b_fin"):
-                                    section_title("Voci principali", "Valori in milioni nella valuta di bilancio.")
-                                    show_chart(fig_financials(financial_df, chart_rows), key="b_fin", height=280, hovermode="x")
-
-                            financial_df = financial_df.copy()
-                            financial_df.columns = [d.strftime('%Y-%m-%d') if hasattr(d, 'strftime') else str(d) for d in financial_df.columns]
-
-                            st.dataframe(format_financial_table(financial_df), width="stretch")
-                            st.caption("Importi in milioni (Mln) nella valuta di bilancio; utili per azione e aliquote nella loro unità.")
-                        elif fin_status == "error":
-                            st.warning("Yahoo Finance non ha risposto alla richiesta dei bilanci. Di solito è un limite temporaneo "
-                                       "alle richieste (frequente sui server cloud): riprova tra qualche minuto.", icon=":material/cloud_off:")
-                            yahoo_retry_button("fin_retry")
-                        else:
-                            st.warning("Dati di bilancio non disponibili su Yahoo Finance per questo ticker.")
-
-                else:
-                    st.info("Il ticker selezionato è un ETF o un indice: bilanci e multipli di valutazione sono disponibili solo per le azioni singole.")
-
-                    vol_avg_3m = info.get('averageVolume', 0)
-                    vol_3m_str = f"{vol_avg_3m/1e6:.2f} Mln" if vol_avg_3m else "N/D"
-                    kpi_strip([{"label": "Volume medio di scambio (3 mesi)", "value": vol_3m_str}], "etf")
-
-                    summary = info.get('longBusinessSummary', 'Nessuna descrizione disponibile.')
-                    with st.container(key="panel_b_profile"):
-                        section_title("Descrizione dell'asset")
-                        st.write(summary)
-
-            except TickerNotFound:
-                st.error(f"Yahoo Finance non riconosce il ticker {selected_ticker}: controlla il suffisso di borsa (es. ENI.MI, ASML.AS, SAP.DE).")
-            except YahooUnavailable:
-                st.warning("Yahoo Finance non ha risposto (limite temporaneo alle richieste o problema di rete, frequente sui "
-                           "server cloud). Riprova tra qualche minuto.", icon=":material/cloud_off:")
-                yahoo_retry_button("b_retry")
-            except Exception as ex:
-                st.error(f"Impossibile scaricare i dati per {selected_ticker}. Dettaglio: {ex}")
 
     # ----------------------------------------------------
     # SEZIONE: FRONTIERA EFFICIENTE

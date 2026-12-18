@@ -2527,6 +2527,98 @@ def resolve_to_yahoo_ticker(isin, name):
     return None
 
 
+class TickerNotFound(LookupError):
+    """Yahoo Finance ha risposto, ma il ticker non esiste o non ha quel dato."""
+
+
+class YahooUnavailable(RuntimeError):
+    """Yahoo Finance non ha risposto (limite di richieste, rete, autenticazione momentanea)."""
+
+
+# ---------- Correzione automatica di ticker senza borsa o con la borsa sbagliata ----------
+# Lo stesso strumento ha ticker diversi a seconda della borsa (VWCE.DE, VWCE.MI, VWCE.AS…) e molti file riportano il
+# ticker senza suffisso o con quello di un'altra borsa. Se Yahoo non trova il simbolo, si cerca lo STESSO ticker di base
+# (la parte prima del punto) su altre borse, dando la precedenza a quelle in euro.
+LISTING_SUFFIXES = ["", ".MI", ".DE", ".AS", ".PA", ".L", ".SW", ".MC", ".F", ".VI", ".BR", ".LS", ".HE", ".ST", ".CO", ".OL", ".TO"]
+LISTING_RANK = {".MI": 0, ".DE": 1, ".AS": 2, ".PA": 3, "": 4, ".F": 5, ".VI": 6, ".BR": 7, ".LS": 8, ".HE": 9, ".MC": 10,
+                ".SW": 11, ".L": 12, ".ST": 13, ".CO": 14, ".OL": 15, ".TO": 16}
+
+
+def _suffix_of(sym):
+    return "." + sym.split(".", 1)[1] if "." in sym else ""
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _symbols_with_prices(symbols):
+    """Tra i simboli indicati, quelli per cui Yahoo ha davvero prezzi recenti (una sola richiesta)."""
+    data = yf.download(list(symbols), period="1mo", auto_adjust=True, progress=False)
+    close = data["Close"] if "Close" in data else data
+    if isinstance(close, pd.Series):
+        close = close.to_frame(symbols[0])
+    return tuple(c_ for c_ in close.columns if close[c_].notna().sum() >= 3)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _find_listing_cached(raw):
+    """(ticker Yahoo funzionante, nome) per un ticker che non risulta su Yahoo. Solleva TickerNotFound se non c'è."""
+    raw = raw.strip().upper()
+    base = raw.split(".")[0]
+    # Prima di sostituire un ticker si ricontrolla (senza cache) che davvero Yahoo non abbia i suoi prezzi: un
+    # errore momentaneo non deve trasformare un simbolo giusto in un altro.
+    try:
+        again = yf.download(raw, period="1mo", auto_adjust=True, progress=False)
+        col_ = again["Close"] if "Close" in again else again
+        if isinstance(col_, pd.DataFrame):
+            col_ = col_.iloc[:, 0] if col_.shape[1] else pd.Series(dtype=float)
+        if col_.notna().sum() >= 3:
+            raise YahooUnavailable(f"{raw} ha prezzi: il problema era momentaneo")
+    except YahooUnavailable:
+        raise
+    except Exception:
+        pass
+    names, from_search = {}, set()
+    for q_ in dict.fromkeys([raw, base]):
+        try:
+            for c_ in _yahoo_search_cached(q_):
+                sym_ = c_["symbol"].upper()
+                if sym_.split(".")[0] == base:
+                    from_search.add(sym_)
+                    names[sym_] = c_["name"]
+        except Exception:
+            pass
+    cands = list(dict.fromkeys(list(from_search) + [base + suf_ for suf_ in LISTING_SUFFIXES]))
+    cands = [c_ for c_ in cands if c_ != raw][:30]
+    if not cands:
+        raise TickerNotFound(raw)
+    ok = _symbols_with_prices(tuple(cands))
+    if not ok:
+        raise TickerNotFound(raw)
+    best = sorted(ok, key=lambda c_: (c_ not in from_search, LISTING_RANK.get(_suffix_of(c_), 99)))[0]
+    return best, names.get(best, "")
+
+
+def find_listing(raw):
+    """Come _find_listing_cached ma restituisce None se non trovato; ricorda gli insuccessi nella sessione."""
+    fails = st.session_state.setdefault("_listing_fails", set())
+    if raw in fails:
+        return None
+    try:
+        return _find_listing_cached(raw)
+    except TickerNotFound:
+        fails.add(raw)
+    except Exception:
+        pass
+    return None
+
+
+def suggest_symbols(raw, n=3):
+    """Simboli simili proposti dalla ricerca di Yahoo (solo come suggerimento, mai applicati da soli)."""
+    try:
+        return [c_["symbol"] for c_ in _yahoo_search_cached(raw)][:n]
+    except Exception:
+        return []
+
+
 # ======================================================
 # CATALOGO CURATO PER LA CLASSIFICAZIONE DEL PORTAFOGLIO (dati editoriali, non esaustivi)
 # ======================================================
@@ -3798,6 +3890,44 @@ def commit_portfolio(new_df):
     st.rerun()
 
 
+def autofix_tickers(missing):
+    """Per i ticker non trovati su Yahoo cerca lo stesso strumento su un'altra borsa e, se lo trova, lo sostituisce
+    nel portafoglio (sommando eventuali righe doppie) e nei target. Rilancia l'app; non fa nulla se non trova niente."""
+    done = st.session_state.setdefault("_autofixed", set())
+    fixes = {}
+    for t_ in missing:
+        if t_ in done:
+            continue
+        hit_ = find_listing(t_)
+        if hit_ and hit_[0] != t_:
+            fixes[t_] = hit_
+    if not fixes:
+        return
+    done.update(fixes)
+    done.update(h_[0] for h_ in fixes.values())
+    rows = []
+    for _, r_ in book["current"].iterrows():
+        r2_ = r_.to_dict()
+        t_ = str(r2_["Ticker"]).strip().upper()
+        r2_["Ticker"] = fixes[t_][0] if t_ in fixes else t_
+        rows.append(r2_)
+    for r_ in rows:   # il merge somma solo se i valori sono numeri validi
+        for k_ in ("Valore_Mercato",):
+            r_[k_] = float(r_[k_]) if pd.notnull(r_[k_]) else 0.0
+        for k_ in ("Valore_Investito", "Prezzo_Carico"):
+            r_[k_] = float(r_[k_]) if pd.notnull(r_[k_]) else None
+        r_["Data_Apertura"] = r_["Data_Apertura"] if pd.notnull(r_["Data_Apertura"]) else None
+    merged, _dups = merge_duplicate_rows(rows)
+    tg_ = st.session_state.get("targets")
+    if isinstance(tg_, dict):
+        for old_, (new_, _n) in fixes.items():
+            if old_ in tg_:
+                tg_.setdefault(new_, tg_[old_])
+                tg_.pop(old_, None)
+    st.session_state["_ticker_fixes"] = [(o_, n_, nm_) for o_, (n_, nm_) in fixes.items()]
+    commit_portfolio(normalize_portfolio(pd.DataFrame(merged)))
+
+
 # --- AREA POSIZIONI: inserimento, blotter, modifica ---
 is_home = selected_nav == "Panoramica"
 if is_home:
@@ -3824,6 +3954,11 @@ with workspace:
             st.warning("Il valore attuale deve essere maggiore di zero.")
         else:
             if get_current_price(nuovo_ticker_clean) is None:
+                hit_ = find_listing(nuovo_ticker_clean)
+                if hit_ and hit_[0] != nuovo_ticker_clean:
+                    st.session_state["_ticker_fixes"] = [(nuovo_ticker_clean, hit_[0], hit_[1])]
+                    nuovo_ticker_clean = hit_[0]
+            if get_current_price(nuovo_ticker_clean) is None:
                 st.session_state["_add_warning"] = (
                     f"'{nuovo_ticker_clean}' aggiunto, ma non è stato possibile verificarlo su Yahoo Finance: "
                     "controlla che il simbolo sia corretto (es. aggiungi il suffisso di borsa come .MI, .DE, .L)."
@@ -3835,6 +3970,11 @@ with workspace:
 
     if st.session_state.get("_add_warning"):
         st.warning(st.session_state.pop("_add_warning"))
+    if st.session_state.get("_ticker_fixes"):
+        fx_ = st.session_state.pop("_ticker_fixes")
+        st.info("Ticker corretti automaticamente (stesso strumento, simbolo/borsa riconosciuti da Yahoo Finance): "
+                + "; ".join(f"**{o_}** → **{n_}**" + (f" ({nm_})" if nm_ else "") for o_, n_, nm_ in fx_)
+                + ". Se non è lo strumento che intendevi, correggilo dalla tabella.", icon=":material/auto_fix_high:")
 
     blotter_slot = st.empty()
     editor_box = (st.expander("Modifica o rimuovi posizioni", expanded=False, icon=":material/edit_note:")
@@ -4058,14 +4198,6 @@ def load_benchmark_data(ticker, years):
 # un errore, a volte restituisce semplicemente un risultato VUOTO. Un vuoto non va mai memorizzato in cache come
 # "nessun dato", altrimenti il problema resta bloccato per ore: le funzioni in cache sollevano un errore e i wrapper
 # lo traducono in un esito esplicito ("non trovato" oppure "Yahoo non risponde").
-class TickerNotFound(LookupError):
-    """Yahoo Finance ha risposto, ma il ticker non esiste o non ha quel dato."""
-
-
-class YahooUnavailable(RuntimeError):
-    """Yahoo Finance non ha risposto (limite di richieste, rete, autenticazione momentanea)."""
-
-
 def _is_transient(err):
     msg = f"{type(err).__name__} {err}".lower()
     return any(k in msg for k in ("ratelimit", "too many requests", "429", "401", "crumb", "unauthorized", "timeout",
@@ -4218,6 +4350,12 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
 
         df = df.dropna(how='all', axis=1)
 
+        # Ticker senza dati: prima si prova a trovare lo stesso strumento su un'altra borsa (es. VWCE → VWCE.DE)
+        _missing_now = [t_ for t_ in tickers if t_ not in df.columns]
+        if _missing_now:
+            with st.spinner("Cerco i ticker non riconosciuti su altre borse…"):
+                autofix_tickers(_missing_now)
+
         if df.empty:
             st.error("Nessun dato recuperato per i ticker specificati. Controlla i simboli.")
             st.stop()
@@ -4225,8 +4363,13 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
         available_tickers = [col for col in df.columns if col in tickers]
 
         if len(available_tickers) < len(tickers):
-            missing = set(tickers) - set(available_tickers)
-            st.warning(f"Alcuni ticker non sono stati trovati su Yahoo Finance e sono stati esclusi: {', '.join(missing)}")
+            missing = [t_ for t_ in tickers if t_ not in available_tickers]
+            hints = []
+            for m_ in missing:
+                sg_ = [x_ for x_ in suggest_symbols(m_) if x_ not in tickers]
+                hints.append(m_ + (f" (forse: {', '.join(sg_)})" if sg_ else ""))
+            st.warning("Alcuni ticker non sono stati trovati su Yahoo Finance, nemmeno su altre borse, e sono stati esclusi: "
+                       + ", ".join(hints) + ". Controlla il simbolo e correggilo dalla tabella delle posizioni.")
 
         weights_dict = dict(zip(tickers, weights_target))
         aligned_weights = np.array([weights_dict[t] for t in available_tickers])
@@ -5026,6 +5169,17 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
 
         with st.spinner("Recupero informazioni sui fondi..."):
             asset_types = {t: get_asset_type(t) for t in all_overlap_candidates}
+            # ticker non riconosciuti: si prova lo stesso strumento su un'altra borsa (es. SWDA → SWDA.MI)
+            _renamed = {}
+            for t in [t_ for t_ in all_overlap_candidates if asset_types.get(t_) == 'N/D']:
+                hit_ = find_listing(t)
+                if hit_ and hit_[0] not in all_overlap_candidates:
+                    _renamed[t] = hit_[0]
+            if _renamed:
+                all_overlap_candidates = [_renamed.get(t, t) for t in all_overlap_candidates]
+                extra_tickers = [_renamed.get(t, t) for t in extra_tickers]
+                asset_types = {t: get_asset_type(t) for t in all_overlap_candidates}
+                st.caption("Ticker corretti automaticamente: " + ", ".join(f"{o_} → {n_}" for o_, n_ in _renamed.items()))
             unreachable = [t for t in all_overlap_candidates if asset_types.get(t) == 'ERR']
             # se Yahoo non risponde sul tipo, si prova comunque a leggere le posizioni: se ci sono, è un fondo
             etf_candidates = [t for t in all_overlap_candidates if asset_types.get(t) in ('ETF', 'MUTUALFUND', 'ERR')]

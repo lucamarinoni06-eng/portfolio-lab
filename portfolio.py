@@ -1694,7 +1694,24 @@ class StoreFile:
 SAVE_FILE = StoreFile("portfolio_save.json")
 TRANSACTIONS_FILE = StoreFile("transactions_save.json")
 HISTORY_FILE = StoreFile("history.json")
-STORE_FILES = (SAVE_FILE, TRANSACTIONS_FILE, HISTORY_FILE)
+PREFS_FILE = StoreFile("preferences.json")
+STORE_FILES = (SAVE_FILE, TRANSACTIONS_FILE, HISTORY_FILE, PREFS_FILE)
+
+
+def load_prefs():
+    """Preferenze dell'utente (dashboard, avvisi, categorie personalizzate)."""
+    try:
+        data = json.loads(PREFS_FILE.read_text(encoding="utf-8")) if PREFS_FILE.exists() else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_prefs(prefs):
+    try:
+        PREFS_FILE.write_text(json.dumps(prefs, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e_:
+        st.warning(f"Preferenze non salvate: {e_}")
 BACKUP_FORMAT = "portfolio-lab-backup"
 
 
@@ -1723,6 +1740,7 @@ def import_backup(raw):
         if name in known and isinstance(content, dict):
             known[name].write_text(json.dumps(content, ensure_ascii=False, indent=1), encoding="utf-8")
             n += 1
+    st.session_state["_prefs_gen"] = st.session_state.get("_prefs_gen", 0) + 1   # i controlli rileggono le preferenze
     return n
 
 
@@ -2698,6 +2716,15 @@ def classify_ticker_live(ticker):
 
 
 def classify_portfolio_ticker(ticker):
+    """Classificazione di un ticker, con l'eventuale categoria personalizzata dall'utente."""
+    out = _classify_portfolio_ticker(ticker)
+    custom = (load_prefs().get("categories") or {}).get(ticker)
+    if custom:
+        out.update({"Categoria": custom, "Fonte": "Personalizzata"})
+    return out
+
+
+def _classify_portfolio_ticker(ticker):
     """Classifica un ticker del portafoglio: usa prima il catalogo curato (etichette più
     consistenti), e solo se il titolo non è presente ricorre a Yahoo Finance in tempo reale."""
     if ticker in CATALOG_BY_TICKER:
@@ -4340,6 +4367,242 @@ def get_top_holdings_pct(ticker, with_status=False):
     return (out, status) if with_status else out
 
 
+# ---------- Avvisi di portafoglio ----------
+ALERT_DEFAULTS = {"drift": 5.0, "drawdown": 10.0, "stock": 10.0, "month": 10.0}
+
+
+def _it(x, dec=1, sign=False):
+    return (f"{x:+.{dec}f}" if sign else f"{x:.{dec}f}").replace(".", ",")
+
+
+ALERT_TYPES = {"drift": "Scostamento dal target", "drawdown": "Discesa dal massimo", "stock": "Concentrazione su un'azione",
+               "risk": "Rischio sproporzionato", "month": "Forte calo nel mese", "stale": "Prezzi non aggiornati"}
+
+
+def build_alerts(rows, targets, drawdown_now, month_returns, last_dates, ref_date, th, enabled=None):
+    """→ lista di (livello 'alto'|'medio'|'info', titolo, dettaglio). Tutti i valori *_pct e le soglie sono in punti percentuali.
+    rows: righe del blotter; month_returns: {ticker: rendimento ~1 mese in frazione}; last_dates: {ticker: ultima data prezzo}."""
+    on = set(ALERT_TYPES if enabled is None else enabled)
+    out = []
+    tg = {str(k).upper(): float(v) for k, v in (targets or {}).items() if v is not None}
+    held = [r for r in rows if r.get("weight") is not None]
+    if "drift" in on and tg and any(r["ticker"] in tg for r in held):
+        for r in held:
+            diff = r["weight"] * 100 - tg.get(r["ticker"], 0.0)
+            if abs(diff) >= th["drift"]:
+                out.append(("alto" if abs(diff) >= 2 * th["drift"] else "medio",
+                            f"{r['ticker']}: {'sopra' if diff > 0 else 'sotto'} il target di {_it(abs(diff))} punti",
+                            f"Pesa {_it(r['weight'] * 100)}% contro un obiettivo di {_it(tg.get(r['ticker'], 0.0))}%."))
+    if "drawdown" in on and drawdown_now is not None and drawdown_now * 100 <= -th["drawdown"]:
+        out.append(("alto", f"Portafoglio a {_it(drawdown_now * 100)}% dal massimo",
+                    f"La discesa attuale supera la soglia di {_it(th['drawdown'], 0)}%."))
+    for r in held:
+        w = r["weight"] * 100
+        if "stock" in on and r.get("kind") == "Azione" and w >= th["stock"]:
+            out.append(("medio", f"{r['ticker']}: singola azione al {_it(w)}% del portafoglio",
+                        f"Concentrazione oltre la soglia di {_it(th['stock'], 0)}% su un solo emittente."))
+        risk = r.get("risk")
+        if "risk" in on and risk is not None and risk * 100 >= 20 and risk * 100 - w >= 10:
+            out.append(("medio", f"{r['ticker']}: {_it(risk * 100, 0)}% del rischio con il {_it(w, 0)}% del peso",
+                        "Questa posizione muove il portafoglio molto più di quanto suggerisca il suo peso."))
+        m = month_returns.get(r["ticker"])
+        if "month" in on and m is not None and m * 100 <= -th["month"]:
+            out.append(("alto", f"{r['ticker']}: {_it(m * 100)}% nell'ultimo mese",
+                        f"Calo oltre la soglia di {_it(th['month'], 0)}% in circa 21 sedute."))
+    stale = [f"{t} ({d:%d/%m})" for t, d in last_dates.items() if (ref_date - d).days > 5]
+    if "stale" in on and stale:
+        out.append(("info", "Prezzi non aggiornati", "Ultimo dato meno recente del resto per: " + ", ".join(stale) + "."))
+    order = {"alto": 0, "medio": 1, "info": 2}
+    return sorted(out, key=lambda a: order[a[0]])
+
+
+# ---------- Sintesi di periodo ----------
+PERIODS = {"Ultima settimana": 5, "Ultimo mese": 21, "Ultimi 3 mesi": 63}
+
+
+def period_summary(prices, tickers_, weights, sessions, bench=None):
+    """Risultato degli ultimi `sessions` giorni di borsa, con i pesi attuali: totale, contributi dei titoli, benchmark."""
+    n = min(sessions, len(prices) - 1)
+    if n < 1:
+        return None
+    ret = prices[list(tickers_)].iloc[-1] / prices[list(tickers_)].iloc[-1 - n] - 1
+    contrib = pd.Series(ret.values * np.asarray(weights), index=list(tickers_)).sort_values(ascending=False)
+    out = {"start": prices.index[-1 - n], "end": prices.index[-1], "total": float(contrib.sum()),
+           "best": [(t, float(ret[t]), float(c)) for t, c in contrib.head(3).items() if c > 0],
+           "worst": [(t, float(ret[t]), float(c)) for t, c in contrib.iloc[::-1].head(3).items() if c < 0], "bench": None}
+    if bench is not None:
+        b = bench[(bench.index >= out["start"]) & (bench.index <= out["end"])].dropna()
+        if len(b) > 1:
+            out["bench"] = float(b.iloc[-1] / b.iloc[0] - 1)
+    return out
+
+
+def summary_lines(sm, bench_name, snapshot=None, total_value=None):
+    """Frasi che riassumono il periodo, usate sia nella dashboard sia nel PDF."""
+    if not sm:
+        return []
+    out = [f"Dal {sm['start']:%d/%m} al {sm['end']:%d/%m} il portafoglio ha fatto {_it(sm['total'] * 100, 1, True)}%"
+           + (f" contro {_it(sm['bench'] * 100, 1, True)}% di {bench_name}." if sm["bench"] is not None else ".")]
+    if sm["best"]:
+        out.append("Ha contribuito di più: " + ", ".join(f"{t} ({_it(r * 100, 1, True)}%)" for t, r, _ in sm["best"]) + ".")
+    if sm["worst"]:
+        out.append("Ha pesato in negativo: " + ", ".join(f"{t} ({_it(r * 100, 1, True)}%)" for t, r, _ in sm["worst"]) + ".")
+    if snapshot and total_value and abs(total_value - snapshot["total"]) >= 1:
+        diff = total_value - snapshot["total"]
+        out.append(f"Rispetto allo snapshot del {pd.Timestamp(snapshot['date']):%d/%m/%Y} il valore è variato di "
+                   f"{'+' if diff >= 0 else '-'}€ {abs(diff):,.0f}".replace(",", ".") + " (versamenti e prelievi inclusi).")
+    return out
+
+
+# ---------- Report PDF ----------
+def build_pdf_report(data):
+    """Report A4 in PDF (bytes), disegnato con matplotlib: sintesi, grafici, posizioni, avvisi e avvertenze."""
+    import textwrap
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_pdf import PdfPages
+    from matplotlib.ticker import FuncFormatter, PercentFormatter
+
+    NAVY, INK, MUTED, LINE = "#1F3A68", "#1B2635", "#6C7A8C", "#D9DFE8"
+    W, H = 8.27, 11.69
+    buf = io.BytesIO()
+    pages = []
+
+    def esc(t):   # in matplotlib due "$" attiverebbero la notazione matematica
+        return str(t).replace("$", r"\$")
+
+    def new_page(subtitle):
+        fig = Figure(figsize=(W, H))
+        pages.append(fig)
+        fig.text(0.07, 0.955, esc(data["title"]), fontsize=17, color=NAVY, weight="bold")
+        fig.text(0.07, 0.933, esc(subtitle), fontsize=9.5, color=MUTED)
+        fig.add_artist(__import__("matplotlib").lines.Line2D([0.07, 0.93], [0.922, 0.922], color=NAVY, lw=1.2))
+        fig.text(0.07, 0.035, "Strumento didattico e dimostrativo: non è consulenza in materia di investimenti. "
+                              "Dati Yahoo Finance, non verificati.", fontsize=7.2, color=MUTED)
+        return fig
+
+    def style(ax, title):
+        ax.set_title(title, loc="left", fontsize=10.5, color=INK, weight="bold", pad=8)
+        ax.tick_params(labelsize=7.5, colors=MUTED, length=0)
+        ax.grid(axis="y", color=LINE, lw=0.6)
+        for sp in ax.spines.values():
+            sp.set_visible(False)
+
+    def table(fig, top, heads, rows, widths, row_h=0.0205, aligns=None):
+        x0 = 0.07
+        xs = [x0 + sum(widths[:i]) for i in range(len(widths))]
+        aligns = aligns or ["left"] * len(widths)
+
+        def cell(i, y, text, **kw):
+            al = aligns[i]
+            fig.text(xs[i] + (widths[i] - 0.006 if al == "right" else 0), y, esc(text), ha=al, **kw)
+
+        for i, h_ in enumerate(heads):
+            cell(i, top, h_, fontsize=7.5, color=MUTED, weight="bold")
+        y = top - row_h
+        for r in rows:
+            fig.add_artist(__import__("matplotlib").lines.Line2D([0.07, 0.93], [y + row_h * 0.68] * 2, color=LINE, lw=0.5))
+            for i, v in enumerate(r):
+                cell(i, y, v, fontsize=8, color=INK)
+            y -= row_h
+        return y
+
+    def para_on(fig, text, y, size=8.5, color=INK, bold=False, width=105):
+        for line in textwrap.wrap(text, width):
+            if y < 0.07:
+                return y
+            fig.text(0.07, y, esc(line), fontsize=size, color=color, weight="bold" if bold else "normal")
+            y -= size * 0.0017
+        return y
+
+    # Pagina 1: cosa è successo e cosa richiede attenzione
+    fig = new_page(data["subtitle"])
+    y = para_on(fig, f"Sintesi · {data['period_label'].lower()}", 0.89, 11, NAVY, True) - 0.006
+    for line in data["summary"] or ["Storico insufficiente per la sintesi del periodo."]:
+        y = para_on(fig, line, y) - 0.004
+    groups = [("Richiede attenzione", [a for a in data["alerts"] if a[0] != "info"], "Niente richiede attenzione con le soglie impostate."),
+              ("Per informazione", [a for a in data["alerts"] if a[0] == "info"], "")]
+    for heading, items, empty in groups:
+        if not items and not empty:
+            continue
+        y = para_on(fig, heading, y - 0.018, 11, NAVY, True) - 0.006
+        if not items:
+            y = para_on(fig, empty, y)
+        for i, (level, title, detail) in enumerate(items):
+            if y < 0.25:
+                y = para_on(fig, f"Altre {len(items) - i} voci sono visibili nell'app.", y, color=MUTED)
+                break
+            y = para_on(fig, f"[{level.upper()}] {title}" if level != "info" else title, y, bold=True)
+            y = para_on(fig, detail, y, color=MUTED) - 0.006
+    y = para_on(fig, "Metodo", y - 0.015, 11, NAVY, True) - 0.006
+    for t in data["method"]:
+        y = para_on(fig, "• " + t, y) - 0.004
+
+    # Pagina 2: indicatori e grafici
+    fig = new_page("Indicatori e andamento")
+    for i, (label, value) in enumerate(data["kpis"]):
+        col, row = i % 3, i // 3
+        x, y = 0.07 + col * 0.29, 0.885 - row * 0.055
+        fig.text(x, y, label.upper(), fontsize=7.2, color=MUTED, weight="bold")
+        fig.text(x, y - 0.026, esc(value), fontsize=15, color=INK)
+    ax = fig.add_axes([0.09, 0.47, 0.84, 0.25])
+    port = data["port_cum"]
+    ax.plot(port.index, port.values, color=NAVY, lw=1.5, label="Portafoglio")
+    if data.get("bench_cum") is not None:
+        ax.plot(data["bench_cum"].index, data["bench_cum"].values, color="#C28A1E", lw=1.2, label=data["bench_name"])
+    style(ax, "Andamento (base 100 a inizio periodo)")
+    ax.legend(fontsize=7.5, frameon=False, loc="upper left")
+    ax2 = fig.add_axes([0.09, 0.25, 0.84, 0.15])
+    dd = data["drawdown"] * 100
+    ax2.fill_between(dd.index, dd.values, 0, color="#C0453F", alpha=0.35, lw=0)
+    style(ax2, "Discesa dal massimo")
+    ax2.yaxis.set_major_formatter(PercentFormatter(decimals=0))
+    ax3 = fig.add_axes([0.09, 0.08, 0.84, 0.11])
+    yr = data["yearly"] * 100
+    bars = ax3.bar([str(i) for i in yr.index], yr.values, width=0.5, color=["#2E8B62" if v >= 0 else "#C0453F" for v in yr.values])
+    ax3.bar_label(bars, labels=[_it(v, 1, True) + "%" for v in yr.values], fontsize=7.5, color=INK, padding=2)
+    style(ax3, "Rendimento per anno (primo e ultimo parziali)")
+    ax3.margins(y=0.25)
+    ax3.yaxis.set_major_formatter(PercentFormatter(decimals=0))
+
+    # Pagine posizioni
+    rows = sorted(data["positions"], key=lambda r: r["value"], reverse=True)
+    tg = data.get("targets") or {}
+    heads = ["TICKER", "STRUMENTO", "TIPO", "VALORE", "PESO", "TARGET", "P/L %", "VOLAT."]
+    widths = [0.10, 0.29, 0.07, 0.11, 0.07, 0.07, 0.08, 0.07]
+    aligns = ["left", "left", "left", "right", "right", "right", "right", "right"]
+
+    def fmt_row(r):
+        name = str(r["name"] or "")
+        return [r["ticker"], name if len(name) <= 36 else name[:35] + "…", r["kind"],
+                f"€ {r['value']:,.0f}".replace(",", "."),
+                _it(r["weight"] * 100) + "%" if r.get("weight") is not None else "n.d.",
+                _it(tg[r["ticker"]]) + "%" if r["ticker"] in tg else "–",
+                _it(r["pnl_pct"], 1, True) + "%" if r.get("pnl_pct") is not None else "–",
+                _it(r["vol"] * 100) + "%" if r.get("vol") is not None else "n.d."]
+
+    per_page = 36
+    for k in range(0, len(rows), per_page):
+        fig = new_page("Posizioni" + (" (segue)" if k else ""))
+        y = table(fig, 0.895, heads, [fmt_row(r) for r in rows[k:k + per_page]], widths, aligns=aligns)
+    chunk = rows[:15]
+    h_bar = min(0.3, 0.018 * len(chunk) + 0.02)
+    if y - h_bar - 0.06 < 0.07:
+        fig = new_page("Allocazione")
+        y = 0.9
+    ax = fig.add_axes([0.16, y - h_bar - 0.04, 0.76, h_bar])
+    ax.barh([r["ticker"] for r in chunk][::-1], [(r.get("weight") or 0) * 100 for r in chunk][::-1], color=NAVY, height=0.6)
+    style(ax, "Peso delle prime posizioni")
+    ax.grid(axis="x", color=LINE, lw=0.6)
+    ax.grid(False, axis="y")
+    ax.xaxis.set_major_formatter(PercentFormatter(decimals=0))
+
+    with PdfPages(buf) as pdf:
+        for i, f in enumerate(pages):
+            f.text(0.93, 0.035, f"{i + 1}/{len(pages)}", ha="right", fontsize=7.2, color=MUTED)
+            pdf.savefig(f)
+    return buf.getvalue()
+
+
 if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
     try:
         df = load_data(tuple(tickers), years)
@@ -4534,42 +4797,152 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
         ret_delta = None
         if bench_total_return is not None:
             ret_delta = f"{(period_return - bench_total_return) * 100:+.1f} pt vs {bench_name}".replace(".", ",")
-        kpi_strip([
-            {"label": "Valore totale", "value": fmt_eur(total_val), "delta": value_delta,
-             "help": "Somma dei valori di mercato inseriti. Il dato sotto è il profitto/perdita rispetto al valore investito, "
-                     "calcolato solo per le posizioni con un Valore investito noto."},
-            {"label": f"Rendimento ({years} {anni_txt})", "value": fmt_pct(period_return * 100, 1, sign=True), "delta": ret_delta,
-             "help": "Rendimento complessivo del portafoglio nel periodo di storico scelto, con i pesi attuali tenuti costanti."},
-            {"label": "Volatilità annua", "value": fmt_pct(annual_volatility * 100, 1),
-             "help": "Quanto oscilla il valore del portafoglio in un anno (deviazione standard annualizzata dei rendimenti giornalieri)."},
-            {"label": "Sharpe ratio", "value": f"{sharpe_ratio:.2f}".replace(".", ","),
-             "help": "Rendimento in eccesso rispetto a un tasso privo di rischio del 2% per unità di volatilità. Sopra 1 è generalmente buono."},
-            {"label": "Perdita massima", "value": fmt_pct(max_drawdown * 100, 1),
-             "help": "La discesa più ampia dal punto più alto al punto più basso successivo nel periodo (max drawdown)."},
-        ], "home")
+        all_kpis = {
+            "Valore totale": {"label": "Valore totale", "value": fmt_eur(total_val), "delta": value_delta,
+                              "help": "Somma dei valori di mercato. Sotto, il profitto/perdita sulle posizioni con un valore investito noto."},
+            "Rendimento": {"label": f"Rendimento ({years} {anni_txt})", "value": fmt_pct(period_return * 100, 1, sign=True), "delta": ret_delta,
+                           "help": "Rendimento nel periodo di storico scelto, con i pesi attuali tenuti costanti."},
+            "Perdita massima": {"label": "Perdita massima", "value": fmt_pct(max_drawdown * 100, 1),
+                                "help": "La discesa più ampia da un massimo al minimo successivo nel periodo."},
+            "Volatilità annua": {"label": "Volatilità annua", "value": fmt_pct(annual_volatility * 100, 1),
+                                 "help": "Quanto oscilla il portafoglio in un anno."},
+            "Sharpe ratio": {"label": "Sharpe ratio", "value": f"{sharpe_ratio:.2f}".replace(".", ","),
+                             "help": "Rendimento oltre il 2% privo di rischio per unità di volatilità."},
+        }
+        all_sections = ["Andamento", "Allocazione", "Discesa dal massimo", "Peso e rischio"]
 
-        col_perf, col_alloc = st.columns([2, 1])
-        with col_perf:
-            with st.container(key="panel_perf"):
-                section_title("Andamento del portafoglio", "Base 100 a inizio periodo. Usa i pulsanti in alto a destra per cambiare orizzonte.")
-                if bench_cum is not None:
-                    show_chart(fig_performance(port_cum_cmp, bench_cum, bench_name), key="home_perf", height=340)
-                else:
-                    show_chart(fig_performance(port_cum), key="home_perf", height=340)
-        with col_alloc:
-            with st.container(key="panel_alloc"):
-                section_title("Allocazione", "Peso di ogni posizione sul totale.")
-                show_chart(fig_allocation(order), key="home_alloc", height=max(340, 24 * len(order)), hovermode="closest")
+        prefs = load_prefs()
+        dash = dict(prefs.get("dashboard") or {})
+        gen_ = st.session_state.get("_prefs_gen", 0)
+        with st.popover("Personalizza", icon=":material/tune:"):
+            kpi_sel = st.multiselect("Indicatori in alto", list(all_kpis),
+                                     default=[k_ for k_ in dash.get("kpis", list(all_kpis)[:3]) if k_ in all_kpis], key=f"pf_kpi_{gen_}")
+            sec_sel = st.multiselect("Grafici", all_sections,
+                                     default=[k_ for k_ in dash.get("sections", all_sections[:2]) if k_ in all_sections], key=f"pf_sec_{gen_}")
+            al_sel = st.multiselect("Avvisi attivi", list(ALERT_TYPES), format_func=ALERT_TYPES.get,
+                                    default=[k_ for k_ in dash.get("alerts", list(ALERT_TYPES)) if k_ in ALERT_TYPES], key=f"pf_al_{gen_}")
+            st.caption("Soglie")
+            th = {**ALERT_DEFAULTS, **(dash.get("thresholds") or {})}
+            for k_, lab_ in [("drift", "Scostamento dal target (punti)"), ("drawdown", "Discesa dal massimo (%)"),
+                             ("stock", "Peso di una singola azione (%)"), ("month", "Calo in un mese (%)")]:
+                th[k_] = st.number_input(lab_, min_value=1.0, max_value=90.0, value=float(th[k_]), step=1.0, key=f"al_{k_}_{gen_}")
+        new_dash = {"kpis": kpi_sel, "sections": sec_sel, "alerts": al_sel, "thresholds": th}
+        default_dash = {"kpis": list(all_kpis)[:3], "sections": all_sections[:2], "alerts": list(ALERT_TYPES), "thresholds": ALERT_DEFAULTS}
+        if new_dash != {**default_dash, **dash}:
+            prefs["dashboard"] = new_dash
+            save_prefs(prefs)
 
-        col_dd, col_rc = st.columns(2)
-        with col_dd:
-            with st.container(key="panel_dd"):
-                section_title("Discesa dal massimo", "Di quanto il portafoglio era sotto il suo massimo precedente.")
-                show_chart(fig_drawdown(drawdown), key="home_dd", height=260, legend=False)
-        with col_rc:
-            with st.container(key="panel_rc"):
-                section_title("Peso e rischio per posizione", "Una posizione con quota di rischio ben più alta del peso pesa più di quanto sembra.")
-                show_chart(fig_weight_vs_risk(available_tickers, aligned_weights, risk_contrib), key="home_rc", height=260, hovermode="x")
+        # ----- Priorità -----
+        cur_targets = st.session_state.get("targets", targets_loaded) or {}
+        last_dates = {t_: df_local[t_].dropna().index[-1] for t_ in available_tickers}
+        month_rets = {t_: float(prices_ff[t_].iloc[-1] / prices_ff[t_].iloc[-22] - 1) for t_ in available_tickers} if len(prices_ff) > 22 else {}
+        alerts = build_alerts(blotter_rows, cur_targets, float(drawdown.iloc[-1]), month_rets, last_dates, df.index[-1], th, al_sel)
+        last_report = prefs.get("last_report")
+        if last_report and (pd.Timestamp.now() - pd.Timestamp(last_report)).days >= 30:
+            alerts.append(("info", "È ora di un nuovo report", f"L'ultimo è del {pd.Timestamp(last_report):%d/%m/%Y}."))
+        attention = [a_ for a_ in alerts if a_[0] != "info"]
+        info_items = [a_ for a_ in alerts if a_[0] == "info"]
+        month_sm = period_summary(prices_ff, available_tickers, aligned_weights, PERIODS["Ultimo mese"], benchmark_series)
+
+        box_ = {"alto": (st.error, ":material/priority_high:"), "medio": (st.warning, ":material/warning:")}
+        with st.container(key="panel_alerts"):
+            section_title("Richiede attenzione", "Solo ciò che supera le tue soglie, dal più urgente.")
+            if not attention:
+                st.success("Niente da segnalare: il portafoglio è entro le soglie.", icon=":material/check_circle:")
+            for level_, title_, detail_ in attention[:3]:
+                show_, icon_ = box_[level_]
+                show_(f"**{title_}** — {detail_}", icon=icon_)
+            if len(attention) > 3:
+                with st.expander(f"Altri {len(attention) - 3} da controllare"):
+                    for level_, title_, detail_ in attention[3:]:
+                        st.markdown(f"- **{title_}** — {detail_}")
+            if "drift" in al_sel and not cur_targets:
+                st.caption("Per gli avvisi sullo scostamento imposta i target nella pagina Ribilanciamento.")
+            with st.expander("Per informazione", icon=":material/info:"):
+                for line_ in summary_lines(month_sm, bench_name):
+                    st.markdown(f"- {line_}")
+                for _l, title_, detail_ in info_items:
+                    st.markdown(f"- **{title_}** — {detail_}")
+
+        if kpi_sel:
+            kpi_strip([all_kpis[k_] for k_ in all_kpis if k_ in kpi_sel], "home")
+
+        def panel_(name_):
+            if name_ == "Andamento":
+                with st.container(key="panel_perf"):
+                    section_title("Andamento del portafoglio", "Base 100 a inizio periodo.")
+                    if bench_cum is not None:
+                        show_chart(fig_performance(port_cum_cmp, bench_cum, bench_name), key="home_perf", height=340)
+                    else:
+                        show_chart(fig_performance(port_cum), key="home_perf", height=340)
+            elif name_ == "Allocazione":
+                with st.container(key="panel_alloc"):
+                    section_title("Allocazione", "Peso di ogni posizione sul totale.")
+                    show_chart(fig_allocation(order), key="home_alloc", height=max(340, 24 * len(order)), hovermode="closest")
+            elif name_ == "Discesa dal massimo":
+                with st.container(key="panel_dd"):
+                    section_title("Discesa dal massimo", "Di quanto il portafoglio era sotto il suo massimo precedente.")
+                    show_chart(fig_drawdown(drawdown), key="home_dd", height=260, legend=False)
+            else:
+                with st.container(key="panel_rc"):
+                    section_title("Peso e rischio per posizione", "Quota di rischio ben più alta del peso = pesa più di quanto sembra.")
+                    show_chart(fig_weight_vs_risk(available_tickers, aligned_weights, risk_contrib), key="home_rc", height=260, hovermode="x")
+
+        chosen = [n_ for n_ in all_sections if n_ in sec_sel]
+        for k_ in range(0, len(chosen), 2):
+            pair = chosen[k_:k_ + 2]
+            if len(pair) == 1:
+                panel_(pair[0])
+            else:
+                cols_ = st.columns([2, 1] if pair == ["Andamento", "Allocazione"] else 2)
+                for col_, n_ in zip(cols_, pair):
+                    with col_:
+                        panel_(n_)
+
+        # ----- Report PDF -----
+        with st.container(key="panel_report"):
+            section_title("Report PDF", "Cosa è cambiato nel periodo, cosa richiede attenzione, grafici e posizioni.")
+            rc1, rc2, rc3 = st.columns([2, 1.2, 1], vertical_alignment="bottom")
+            report_title = rc1.text_input("Titolo del report", value="Report di portafoglio", key="report_title",
+                                          max_chars=60, help="Non inserire nomi di clienti reali.").strip() or "Report di portafoglio"
+            period_name = rc2.selectbox("Periodo della sintesi", list(PERIODS), index=1, key="report_period")
+            report_sig = repr((report_title, period_name, years, bench_name, str(df.index[-1]), sorted(cur_targets.items()), th, al_sel,
+                               [(r_["ticker"], r_["value"], r_["pnl"]) for r_ in blotter_rows]))
+            if rc3.button("Prepara il PDF", icon=":material/picture_as_pdf:", width="stretch", key="report_make"):
+                try:
+                    with st.spinner("Creo il report…"):
+                        kpis_ = [(all_kpis[k_]["label"], all_kpis[k_]["value"]) for k_ in all_kpis]
+                        kpis_.append(("Profitto / perdita", f"{_it(pnl_total_pct, 1, True)}%" if pnl_total_pct is not None else "n.d."))
+                        snaps_ = [x_ for x_ in load_history(history_key()) if pd.Timestamp(x_["date"]).date() < pd.Timestamp.now().date()]
+                        period_sm = period_summary(prices_ff, available_tickers, aligned_weights, PERIODS[period_name], benchmark_series)
+                        pdf_ = build_pdf_report({
+                            "title": report_title,
+                            "subtitle": f"Generato il {pd.Timestamp.now():%d/%m/%Y} · prezzi al {df.index[-1]:%d/%m/%Y} · "
+                                        f"{source_label} · analisi in EUR",
+                            "period_label": period_name,
+                            "summary": summary_lines(period_sm, bench_name, snaps_[-1] if snaps_ else None, total_val),
+                            "kpis": kpis_, "port_cum": port_cum_cmp if bench_cum is not None else port_cum,
+                            "bench_cum": bench_cum, "bench_name": bench_name, "drawdown": drawdown,
+                            "yearly": portfolio_returns.groupby(portfolio_returns.index.year).apply(lambda x: (1 + x).prod() - 1),
+                            "positions": blotter_rows, "targets": {str(k).upper(): float(v) for k, v in cur_targets.items()},
+                            "alerts": alerts,
+                            "method": [
+                                f"Rendimenti giornalieri in EUR sugli ultimi {years} {anni_txt} (solo il periodo comune a tutti gli strumenti), "
+                                "con i pesi attuali tenuti costanti: non è la performance effettivamente realizzata.",
+                                "Senza costi né imposte. Sharpe calcolato con un tasso privo di rischio del 2%.",
+                                "Profitto e perdita solo per le posizioni con un valore investito o un prezzo di carico noto.",
+                                "I rendimenti passati non garantiscono quelli futuri.",
+                            ]})
+                        st.session_state["_report"] = (report_sig, pdf_)
+                        prefs["last_report"] = pd.Timestamp.now().date().isoformat()
+                        save_prefs(prefs)
+                except Exception as e_:
+                    st.error(f"Non è stato possibile creare il report: {e_}")
+            ready_ = st.session_state.get("_report")
+            if ready_ and ready_[0] == report_sig:
+                st.download_button("Scarica il report", data=ready_[1], mime="application/pdf", type="primary",
+                                   file_name=f"report_portafoglio_{pd.Timestamp.now():%Y%m%d}.pdf",
+                                   icon=":material/download:", key="report_dl")
 
     # ----------------------------------------------------
     # SEZIONE: ANALISI & RISCHIO
@@ -6218,6 +6591,26 @@ if tickers and len(tickers) > 0 and len(tickers) == len(weights_target):
                 f"Classificati automaticamente via Yahoo Finance (non presenti nel catalogo curato): {', '.join(auto_classified)}. "
                 "Le etichette di categoria per questi titoli possono essere meno uniformi rispetto a quelle del catalogo."
             )
+
+        with st.expander("Personalizza le categorie", icon=":material/category:"):
+            st.caption("Scrivi la tua categoria per un titolo (es. «Difensivo», «Scommesse», «Pensione»). Lascia vuoto per usare quella automatica.")
+            prefs_ = load_prefs()
+            cats_ = dict(prefs_.get("categories") or {})
+            gen_ = st.session_state.get("_prefs_gen", 0)
+            edited_cats = st.data_editor(
+                pd.DataFrame({"Ticker": list(df_classified["Ticker"]), "Categoria usata": list(df_classified["Categoria"]),
+                              "Categoria personalizzata": [cats_.get(t_, "") for t_ in df_classified["Ticker"]]}),
+                hide_index=True, width="stretch", disabled=["Ticker", "Categoria usata"], key=f"cat_edit_{gen_}")
+            if st.button("Applica le categorie", icon=":material/check:", key="cat_apply"):
+                for t_, c_ in zip(edited_cats["Ticker"], edited_cats["Categoria personalizzata"]):
+                    c_ = str(c_ or "").strip()[:40]
+                    if c_ and c_.lower() not in ("nan", "none"):
+                        cats_[t_] = c_
+                    else:
+                        cats_.pop(t_, None)
+                prefs_["categories"] = cats_
+                save_prefs(prefs_)
+                st.rerun()
 
         by_categoria = df_classified.groupby("Categoria")["Valore (€)"].sum().sort_values(ascending=False)
         by_area = df_classified.groupby("Area Geografica")["Valore (€)"].sum().sort_values(ascending=False)

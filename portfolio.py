@@ -3957,10 +3957,22 @@ def autofix_tickers(missing):
 
 # --- AREA POSIZIONI: inserimento, blotter, modifica ---
 is_home = selected_nav == "Panoramica"
+# Ordine della pagina: prima la dashboard (body_slot), poi la tabella delle posizioni in fondo (bottom_slot).
+# Se il portafoglio è vuoto la tabella resta in cima (top_slot), perché è da lì che si comincia.
+_cur_ = book["current"]
+has_positions = bool(len(_cur_) and (_cur_["Ticker"].astype(str).str.strip().ne("") & (pd.to_numeric(_cur_["Valore_Mercato"], errors="coerce") > 0)).any())
+top_slot = st.container()
+body_slot = st.container()
+bottom_slot = st.container()
+pos_slot = bottom_slot if has_positions else top_slot
 if is_home:
-    workspace = st.container()
+    with pos_slot:
+        if has_positions:
+            section_title("Le tue posizioni", "Aggiungi, modifica o rimuovi gli asset: la dashboard sopra si aggiorna di conseguenza.")
+        workspace = st.container()
 else:
-    workspace = st.expander("Posizioni · inserisci e modifica gli asset", expanded=False, icon=":material/edit:")
+    with pos_slot:
+        workspace = st.expander("Posizioni · inserisci e modifica gli asset", expanded=False, icon=":material/edit:")
 
 with workspace:
     with st.container(key="cmdbar"):
@@ -4187,7 +4199,10 @@ with st.sidebar:
             st.caption("Backup ripristinato.")
 
 
+body_slot.__enter__()   # da qui in poi tutta la pagina di analisi si disegna sopra la tabella delle posizioni
 page_header(page_title_, page_sub_)
+if is_home and has_positions:
+    st.caption("Per aggiungere o modificare le posizioni scorri in fondo alla pagina.")
 
 # --- SCARICAMENTO DATI ---
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -6711,3 +6726,5 @@ else:
             "oppure parti dal portafoglio dimostrativo.")
     if input_mode != DEMO_MODE:
         st.button("Carica la demo completa", on_click=load_demo, type="primary", icon=":material/play_arrow:")
+
+body_slot.__exit__(None, None, None)

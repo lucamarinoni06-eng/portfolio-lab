@@ -1562,14 +1562,21 @@ def inject_custom_css():
 
     /* ---------- Avvertenza ---------- */
     .disclaimer {
-        display: flex; gap: 0.55rem; align-items: flex-start; background: #FFF8E6; border: 1px solid #F1DDA6;
-        border-left: 4px solid #D99A06; border-radius: 10px; padding: 0.55rem 0.9rem; font-size: 0.82rem; color: #5B4A1B;
-        margin-bottom: 0.4rem; line-height: 1.45;
+        display: block; background: #FFF8E6; border: 1px solid #F1DDA6;
+        border-left: 4px solid #D99A06; border-radius: 10px; padding: 0.4rem 0.8rem; font-size: 0.8rem; color: #5B4A1B;
+        margin: 0; line-height: 1.4;
     }
+
+    /* ---------- Guida rapida ---------- */
+    .st-key-guide {
+        background: #F1F6FF; border: 1px solid #C9D8F0; border-left: 4px solid var(--brand); border-radius: 12px;
+        padding: 0.8rem 1.1rem 0.9rem; margin-bottom: 0.8rem;
+    }
+    .st-key-guide p { font-size: 0.86rem; line-height: 1.5; }
 
     /* ---------- Barra di inserimento asset ---------- */
     .st-key-srcbox {
-        background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 0.8rem 1.1rem 0.7rem; margin-bottom: 0.8rem;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 0.35rem 1rem 0.35rem; margin-bottom: 0.6rem;
     }
     .st-key-cmdbar {
         background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--brand); border-radius: 12px;
@@ -3640,11 +3647,11 @@ if SAVE_FILE.exists():
     input_mode_options.append("Portafoglio Salvato")
 if st.session_state.get("input_mode") not in (None, *input_mode_options):
     del st.session_state["input_mode"]
-DISCLAIMER_SHORT = ("<b>Strumento didattico e dimostrativo, non è consulenza finanziaria.</b> "
-                    "Dati di mercato da Yahoo Finance, possibili ritardi o errori. "
-                    "Non inserire dati reali di clienti: usa portafogli di prova o anonimizzati.")
-st.html(f'<div class="disclaimer">{DISCLAIMER_SHORT}</div>')
-with st.expander("Avvertenze, limiti dei dati e privacy", icon=":material/gavel:"):
+DISCLAIMER_SHORT = ("<b>Non è consulenza finanziaria.</b> Strumento didattico: dati Yahoo Finance non verificati. "
+                    "Non inserire dati reali di clienti.")
+disc_col, warn_col = st.columns([5, 1.4], vertical_alignment="center")
+disc_col.html(f'<div class="disclaimer">{DISCLAIMER_SHORT}</div>')
+with warn_col.popover("Avvertenze", icon=":material/gavel:", width="stretch"):
     st.markdown(
         "- **Nessuna consulenza.** Portfolio Lab è uno strumento di analisi a scopo didattico e dimostrativo. Analisi, "
         "piani di ribilanciamento, simulazioni e indicatori non costituiscono consulenza in materia di investimenti né "
@@ -3662,9 +3669,32 @@ with st.expander("Avvertenze, limiti dei dati e privacy", icon=":material/gavel:
            "- **Privacy.** In questa installazione locale i dati salvati sono scritti nella cartella `data/` del computer "
            "che esegue l'app. Non inserire dati personali o di clienti reali se l'app è condivisa."))
 with st.container(key="srcbox"):
-    st.markdown('<div class="sec-title">Fonte del portafoglio</div>', unsafe_allow_html=True)
-    input_mode = st.radio("Fonte del portafoglio", input_mode_options, horizontal=True, label_visibility="collapsed", key="input_mode")
+    src_lab, src_radio = st.columns([1, 4], vertical_alignment="center")
+    src_lab.markdown('<div class="sec-title" style="margin:0">Fonte</div>', unsafe_allow_html=True)
+    input_mode = src_radio.radio("Fonte del portafoglio", input_mode_options, horizontal=True, label_visibility="collapsed", key="input_mode")
     src = st.container()   # caricamento file, messaggi di importazione e correzioni manuali
+
+def _set_guide(done):
+    prefs_ = load_prefs()
+    prefs_["guide_done"] = bool(done)
+    save_prefs(prefs_)
+
+
+# ----- Guida rapida: tre passi, visibile al primo accesso e richiamabile in ogni momento (solo in Panoramica) -----
+if selected_nav == "Panoramica" and not load_prefs().get("guide_done"):
+    with st.container(key="guide"):
+        g_head, g_close = st.columns([4, 1], vertical_alignment="center")
+        g_head.markdown('<div class="sec-title">Come si usa · 3 passi</div>', unsafe_allow_html=True)
+        g_close.button("Chiudi", key="guide_dismiss", icon=":material/close:", width="stretch", on_click=_set_guide, args=(True,))
+        g1, g2, g3 = st.columns(3)
+        g1.markdown("**1 · Scegli il portafoglio**  \nProva la demo completa, scrivi tu le posizioni oppure carica un file Excel o CSV "
+                    "dal selettore qui sopra.")
+        g2.markdown("**2 · Guarda cosa conta**  \nIn «Richiede attenzione» trovi solo ciò che supera le tue soglie. "
+                    "Gli indicatori e i grafici si scelgono da «Personalizza».")
+        g3.markdown("**3 · Approfondisci o scarica**  \nIl menu in alto apre rischio, ribilanciamento, test e overlap. "
+                    "In fondo alla Panoramica scarichi il report in PDF.")
+        if input_mode != DEMO_MODE:
+            st.button("Provala con la demo", key="guide_demo", icon=":material/play_arrow:", type="primary", on_click=load_demo)
 
 working_df = pd.DataFrame()
 targets_loaded = {}
@@ -4201,8 +4231,12 @@ with st.sidebar:
 
 body_slot.__enter__()   # da qui in poi tutta la pagina di analisi si disegna sopra la tabella delle posizioni
 page_header(page_title_, page_sub_)
-if is_home and has_positions:
-    st.caption("Per aggiungere o modificare le posizioni scorri in fondo alla pagina.")
+if is_home:
+    hint_col, guide_col = st.columns([5, 1], vertical_alignment="center")
+    if has_positions:
+        hint_col.caption("Per aggiungere o modificare le posizioni scorri in fondo alla pagina.")
+    if load_prefs().get("guide_done"):
+        guide_col.button("Guida rapida", key="guide_show", icon=":material/help:", type="tertiary", on_click=_set_guide, args=(False,))
 
 # --- SCARICAMENTO DATI ---
 @st.cache_data(ttl=1800, show_spinner=False)

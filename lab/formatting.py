@@ -1,14 +1,31 @@
 """Formattazione di numeri, percentuali e valute in stile italiano."""
 
 
+import threading
+
+_local = threading.local()   # per sessione: in inglese migliaia con la virgola e decimali con il punto
+
+
+def set_lang(lang):
+    _local.en = lang == "en"
+
+
+def _is_en():
+    return getattr(_local, "en", False)
+
+
+def _swap(s):
+    return s if _is_en() else s.replace(",", "X").replace(".", ",").replace("X", ".")
+
+
 def fmt_eur(x, decimals=0):
     if round(x, decimals) == 0:
         x = 0.0  # evita "-0"
-    return f"€ {x:,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return _swap(f"€ {x:,.{decimals}f}")
 
 def fmt_pct(x, decimals=1, sign=False):
     s = f"{x:+.{decimals}f}%" if sign else f"{x:.{decimals}f}%"
-    return s.replace(".", ",")
+    return s if _is_en() else s.replace(".", ",")
 
 # ======================================================
 # TEST DEL PORTAFOGLIO: motore (flussi di cassa, valuta, tasse, costi) e metriche
@@ -24,7 +41,7 @@ def fmt_pct(x, decimals=1, sign=False):
 CCY_SYMBOLS = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF "}
 
 def fmt_num(x, decimals=0):
-    return f"{x:,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return _swap(f"{x:,.{decimals}f}")
 
 def fmt_cur(x, ccy="EUR", decimals=0):
     sign = "-" if x < 0 and round(x, decimals) != 0 else ""
@@ -36,4 +53,5 @@ def fmt_cur_signed(x, ccy="EUR", decimals=0):
     return ("+" if x > 0 else "-") + f"{CCY_SYMBOLS.get(ccy, ccy + ' ')}{fmt_num(abs(x), decimals)}"
 
 def _it(x, dec=1, sign=False):
-    return (f"{x:+.{dec}f}" if sign else f"{x:.{dec}f}").replace(".", ",")
+    s = f"{x:+.{dec}f}" if sign else f"{x:.{dec}f}"
+    return s if _is_en() else s.replace(".", ",")
